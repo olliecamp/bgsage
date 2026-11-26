@@ -1,0 +1,30 @@
+# Temporary: repeat the rollout tests that differ on ARM, to separate
+# flaky (race) failures from deterministic ones. Not for upstream.
+name: ARM flaky check
+on:
+  push:
+    branches: [arm-flaky]
+jobs:
+  run:
+    name: ${{ matrix.os }} @ ${{ matrix.ref }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        ref: [main, neon-sigmoid-v2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install . pytest
+      - name: Repeat rollout tests 6 times
+        run: |
+          for i in 1 2 3 4 5 6; do
+            python -m pytest -q -p no:cacheprovider tests/test_rollout_prefill.py tests/test_vr_and_dead_cube.py tests/test_rollout_progress_callback.py -rf 2>&1 | grep -E "^FAILED|passed|failed" | sed "s/^/run$i: /" | tee -a out.txt || true
+          done
+          echo "=== failure counts over 6 runs"; grep "FAILED" out.txt | sed 's/^run[0-9]*: FAILED //; s/ - .*//' | sort | uniq -c | sort -rn
