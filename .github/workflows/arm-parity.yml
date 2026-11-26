@@ -4,7 +4,7 @@ name: ARM parity
 
 on:
   push:
-    branches: [arm-parity]
+    branches: [arm-parity-v2]
   workflow_dispatch:
 
 jobs:
