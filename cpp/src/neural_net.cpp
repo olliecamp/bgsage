@@ -374,17 +374,18 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward(const float* inputs) const 
     // Initialize hidden layer with biases (contiguous memcpy, cache-friendly)
     std::memcpy(hiddens, hidden_biases_.data(), nh * sizeof(float));
 
-    // Collect non-zero inputs into compact arrays to avoid branch mispredictions
-    // and enable multi-input processing (fewer passes over hiddens array).
+    // Collect non-zero inputs into compact arrays to enable multi-input
+    // processing (fewer passes over hiddens array). Whether an input is zero
+    // is unpredictable, so the list is built without branching on it: every
+    // input is written to the next slot, which advances only for a non-zero.
     int nz_idx[256];  // max 244 inputs
     float nz_val[256];
     int n_nz = 0;
     for (int i = 0; i < ni; ++i) {
-        if (inputs[i] != 0.0f) {
-            nz_idx[n_nz] = i;
-            nz_val[n_nz] = inputs[i];
-            n_nz++;
-        }
+        const float value = inputs[i];
+        nz_idx[n_nz] = i;
+        nz_val[n_nz] = value;
+        n_nz += static_cast<int>(value != 0.0f);
     }
 
     // Process groups of non-zero inputs together to reduce hiddens array passes.
@@ -815,6 +816,60 @@ void NeuralNetwork::save_hidden_base(const float* inputs, float* saved_base, flo
     std::memcpy(saved_base, hidden_biases_.data(), n_hidden_ * sizeof(float));
     // Accumulate in input order. The saved pre-sigmoid sums also serve as
     // the unmodified input to the output pass when a prediction is needed.
+#if defined(BGBOT_USE_AVX2) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    // The non-zero inputs are listed first, without a branch on each input,
+    // and then applied four per pass: every hidden sum takes the same FMAs in
+    // the same input order as one input per pass (whose multiply and add these
+    // compilers contract to that FMA), with a quarter of the loads and stores.
+    const int nh = n_hidden_;
+    const int ni = n_inputs_;
+    if (ni <= EXTENDED_CONTACT_INPUTS) {
+        int active[EXTENDED_CONTACT_INPUTS];
+        int n_active = 0;
+        for (int i = 0; i < ni; ++i) {
+            active[n_active] = i;
+            n_active += static_cast<int>(inputs[i] != 0.0f);
+        }
+        const float* columns = hidden_weights_T_.data();
+        const int wide = nh & ~7;
+        int d = 0;
+        for (; d + 3 < n_active; d += 4) {
+            const float* w0 = columns + active[d] * nh;
+            const float* w1 = columns + active[d + 1] * nh;
+            const float* w2 = columns + active[d + 2] * nh;
+            const float* w3 = columns + active[d + 3] * nh;
+            const __m256 v0 = _mm256_set1_ps(inputs[active[d]]);
+            const __m256 v1 = _mm256_set1_ps(inputs[active[d + 1]]);
+            const __m256 v2 = _mm256_set1_ps(inputs[active[d + 2]]);
+            const __m256 v3 = _mm256_set1_ps(inputs[active[d + 3]]);
+            for (int h = 0; h < wide; h += 8) {
+                __m256 sum = _mm256_loadu_ps(saved_base + h);
+                sum = _mm256_fmadd_ps(v0, _mm256_loadu_ps(w0 + h), sum);
+                sum = _mm256_fmadd_ps(v1, _mm256_loadu_ps(w1 + h), sum);
+                sum = _mm256_fmadd_ps(v2, _mm256_loadu_ps(w2 + h), sum);
+                sum = _mm256_fmadd_ps(v3, _mm256_loadu_ps(w3 + h), sum);
+                _mm256_storeu_ps(saved_base + h, sum);
+            }
+        }
+        for (; d < n_active; ++d) {
+            const float* w = columns + active[d] * nh;
+            const __m256 v = _mm256_set1_ps(inputs[active[d]]);
+            for (int h = 0; h < wide; h += 8) {
+                _mm256_storeu_ps(saved_base + h,
+                    _mm256_fmadd_ps(v, _mm256_loadu_ps(w + h), _mm256_loadu_ps(saved_base + h)));
+            }
+        }
+        // Hidden units past the last full vector, one input at a time.
+        if (wide < nh) {
+            for (d = 0; d < n_active; ++d) {
+                const float value = inputs[active[d]];
+                const float* weights = columns + active[d] * nh;
+                for (int h = wide; h < nh; ++h) saved_base[h] += value * weights[h];
+            }
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < n_inputs_; ++i) {
         const float value = inputs[i];
         if (value == 0.0f) continue;
