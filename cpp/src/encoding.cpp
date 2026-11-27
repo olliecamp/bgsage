@@ -1011,25 +1011,60 @@ int mobility(const Board& board) {
     return n;
 }
 
+#if defined(__AVX2__)
+// The player's checkers on points 1-24, eight points per vector (zero where a
+// point is empty or the opponent's), with each lane's point number. Sums over
+// the points are exact integer arithmetic, so they equal the scalar loops'.
+struct OwnPoints {
+    __m256i checkers[3];
+    __m256i point[3];
+    explicit OwnPoints(const Board& board) {
+        const __m256i first = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+        for (int k = 0; k < 3; ++k) {
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(board.data() + 1 + 8 * k));
+            checkers[k] = _mm256_max_epi32(raw, _mm256_setzero_si256());
+            point[k] = _mm256_add_epi32(first, _mm256_set1_epi32(8 * k));
+        }
+    }
+    // Sum over the points of weight(point number, checkers).
+    template <class Weight>
+    int sum(Weight weight) const {
+        const __m256i total = _mm256_add_epi32(
+            _mm256_add_epi32(weight(point[0], checkers[0]), weight(point[1], checkers[1])),
+            weight(point[2], checkers[2]));
+        __m128i half = _mm_add_epi32(_mm256_castsi256_si128(total), _mm256_extracti128_si256(total, 1));
+        half = _mm_add_epi32(half, _mm_shuffle_epi32(half, 0x4E));
+        half = _mm_add_epi32(half, _mm_shuffle_epi32(half, 0xB1));
+        return _mm_cvtsi128_si32(half);
+    }
+};
+#endif
+
 int moment2(const Board& board) {
     // GNUbg I_MOMENT2: one-sided second moment above weighted mean
 
+    // Both passes run over all 25 slots without data-dependent branches (an
+    // empty slot or one at or below the mean contributes zero), so the sums
+    // are those of the conditional loops. Slot i < 24 is point i + 1 and
+    // slot 24 is the bar.
+#if defined(__AVX2__)
+    const OwnPoints own(board);
+    const int bar = std::max(board[25], 0);
+    const __m256i one = _mm256_set1_epi32(1);
+    int total_checkers = bar + own.sum([](__m256i, __m256i n) { return n; });
+    int total_weighted = 24 * bar + own.sum([&](__m256i point, __m256i n) {
+        return _mm256_mullo_epi32(_mm256_sub_epi32(point, one), n);
+    });
+#else
     // Compute weighted mean of checker positions (0-indexed)
     int total_checkers = 0;
     int total_weighted = 0;
     for (int gnubg_i = 0; gnubg_i < 25; ++gnubg_i) {
-        int checkers;
-        if (gnubg_i < 24) {
-            int our_pt = gnubg_i + 1;
-            checkers = (board[our_pt] > 0) ? board[our_pt] : 0;
-        } else {
-            checkers = board[25];  // bar
-        }
-        if (checkers > 0) {
-            total_checkers += checkers;
-            total_weighted += gnubg_i * checkers;
-        }
+        const int checkers = std::max(board[gnubg_i + 1], 0);
+        total_checkers += checkers;
+        total_weighted += gnubg_i * checkers;
     }
+#endif
 
     int mean = 0;
     if (total_checkers > 0) {
@@ -1037,21 +1072,27 @@ int moment2(const Board& board) {
     }
 
     // Compute second moment above mean
+#if defined(__AVX2__)
+    // A point's slot is its number less one, hence `mean + 1` below.
+    const __m256i mean_point = _mm256_set1_epi32(mean + 1);
+    const int bar_above = std::max(24 - mean, 0);
+    int j = (bar_above > 0 ? bar : 0) + own.sum([&](__m256i point, __m256i n) {
+        return _mm256_and_si256(n, _mm256_cmpgt_epi32(point, mean_point));
+    });
+    int k = bar * bar_above * bar_above + own.sum([&](__m256i point, __m256i n) {
+        const __m256i above = _mm256_max_epi32(_mm256_sub_epi32(point, mean_point), _mm256_setzero_si256());
+        return _mm256_mullo_epi32(_mm256_mullo_epi32(n, above), above);
+    });
+#else
     int k = 0;
     int j = 0;
-    for (int gnubg_i = mean + 1; gnubg_i < 25; ++gnubg_i) {
-        int checkers;
-        if (gnubg_i < 24) {
-            int our_pt = gnubg_i + 1;
-            checkers = (board[our_pt] > 0) ? board[our_pt] : 0;
-        } else {
-            checkers = board[25];
-        }
-        if (checkers > 0) {
-            j += checkers;
-            k += checkers * (gnubg_i - mean) * (gnubg_i - mean);
-        }
+    for (int gnubg_i = 0; gnubg_i < 25; ++gnubg_i) {
+        const int checkers = std::max(board[gnubg_i + 1], 0);
+        const int above = std::max(gnubg_i - mean, 0);
+        j += above > 0 ? checkers : 0;
+        k += checkers * above * above;
     }
+#endif
 
     if (j > 0) {
         k = (k + j - 1) / j;  // ceiling division
@@ -1363,54 +1404,80 @@ int compute_piploss(const Board& board) {
 // Optimized versions of feature functions that accept precomputed data
 // to avoid redundant computation (find_opp_back_checker, extract half-boards, etc.)
 
+// The loops below visit a fixed range of points and let a point outside the
+// feature's range, or without our checkers, contribute zero. The integer sums
+// equal those of loops that skip such points, without their data-dependent
+// branches.
+
 static int break_contact_fast(const Board& board, int opp_back) {
     if (opp_back == 0) return 0;
+#if defined(__AVX2__)
+    const __m256i back = _mm256_set1_epi32(opp_back);
+    return (25 - opp_back) * std::max(board[25], 0) + OwnPoints(board).sum([&](__m256i point, __m256i n) {
+        return _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(point, back), _mm256_setzero_si256()), n);
+    });
+#else
     int n = 0;
-    for (int pt = opp_back + 1; pt <= 24; ++pt) {
-        if (board[pt] > 0)
-            n += (pt - opp_back) * board[pt];
-    }
-    if (board[25] > 0)
-        n += (25 - opp_back) * board[25];
+    for (int pt = 1; pt <= 25; ++pt)
+        n += std::max(pt - opp_back, 0) * std::max(board[pt], 0);
     return n;
+#endif
 }
 
 static int free_pip_fast(const Board& board, int opp_back) {
     if (opp_back == 0) return 0;
+#if defined(__AVX2__)
+    const __m256i back = _mm256_set1_epi32(opp_back);
+    return OwnPoints(board).sum([&](__m256i point, __m256i n) {
+        return _mm256_mullo_epi32(_mm256_and_si256(point, _mm256_cmpgt_epi32(back, point)), n);
+    });
+#else
     int p = 0;
-    for (int pt = 1; pt < opp_back; ++pt) {
-        if (board[pt] > 0)
-            p += pt * board[pt];
-    }
+    for (int pt = 1; pt <= 24; ++pt)
+        p += (pt < opp_back ? pt : 0) * std::max(board[pt], 0);
     return p;
+#endif
 }
 
 static int timing_fast(const Board& board, int opp_back) {
-    int gnubg_opp_back = opp_back > 0 ? opp_back - 1 : -1;
-
     int t = 0;
     int no = 0;
 
     t += 24 * board[25];
     no += board[25];
 
-    for (int pt = 24; pt >= 13 && (pt - 1) > gnubg_opp_back; --pt) {
-        int checkers = (board[pt] > 0) ? board[pt] : 0;
-        if (checkers > 0 && checkers != 2) {
-            int n = (checkers > 2) ? (checkers - 2) : 1;
-            no += n;
-            t += (pt - 1) * n;
-        }
+    // Points 7 up to max(12, opp_back) count every checker. Beyond that, on
+    // points 13-24 past the opponent's back checker, only spares count (a
+    // lone checker counts as one, a made point as none).
+    const int full_through = opp_back < 13 ? 12 : opp_back;
+#if defined(__AVX2__)
+    {
+        const OwnPoints own(board);
+        const __m256i one = _mm256_set1_epi32(1);
+        const __m256i full = _mm256_set1_epi32(full_through);
+        // What a point contributes to `no` (zero for the home board).
+        const auto counted = [&](__m256i point, __m256i n) {
+            const __m256i spare = _mm256_add_epi32(
+                _mm256_max_epi32(_mm256_sub_epi32(n, _mm256_set1_epi32(2)), _mm256_setzero_si256()),
+                _mm256_and_si256(_mm256_cmpeq_epi32(n, one), one));
+            const __m256i beyond = _mm256_cmpgt_epi32(point, full);
+            return _mm256_and_si256(_mm256_blendv_epi8(n, spare, beyond),
+                                    _mm256_cmpgt_epi32(point, _mm256_set1_epi32(6)));
+        };
+        no += own.sum(counted);
+        t += own.sum([&](__m256i point, __m256i n) {
+            return _mm256_mullo_epi32(_mm256_sub_epi32(point, one), counted(point, n));
+        });
     }
-
-    int start_pt = (13 > opp_back) ? 12 : opp_back;
-    for (int pt = start_pt; pt >= 7; --pt) {
-        int checkers = (board[pt] > 0) ? board[pt] : 0;
-        if (checkers > 0) {
-            no += checkers;
-            t += (pt - 1) * checkers;
-        }
+#else
+    for (int pt = 7; pt <= 24; ++pt) {
+        const int checkers = std::max(board[pt], 0);
+        const int spare = checkers > 2 ? checkers - 2 : (checkers == 1 ? 1 : 0);
+        const int n = pt <= full_through ? checkers : spare;
+        no += n;
+        t += (pt - 1) * n;
     }
+#endif
 
     for (int pt = 6; pt >= 1; --pt) {
         int checkers = (board[pt] > 0) ? board[pt] : 0;
@@ -1453,17 +1520,11 @@ static float containment_fast(unsigned player_blocks) {
 
 static int mobility_fast(const Board& board, unsigned opp_blocks) {
     int n = 0;
+    // Slot gnubg_i < 24 is point gnubg_i + 1 and slot 24 is the bar. A slot
+    // without our checkers contributes zero; no branch on the checker count.
     for (int gnubg_i = 6; gnubg_i < 25; ++gnubg_i) {
-        int our_pt = gnubg_i + 1;
-        int checkers = 0;
-        if (our_pt <= 24) {
-            checkers = (board[our_pt] > 0) ? board[our_pt] : 0;
-        } else {
-            checkers = board[25];
-        }
-        if (checkers > 0) {
-            n += (gnubg_i - 5) * checkers * anEscapes[(opp_blocks >> (24 - gnubg_i)) & 4095];
-        }
+        const int checkers = std::max(board[gnubg_i + 1], 0);
+        n += (gnubg_i - 5) * checkers * anEscapes[(opp_blocks >> (24 - gnubg_i)) & 4095];
     }
     return n;
 }
