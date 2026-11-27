@@ -1018,8 +1018,8 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward_board_from_base(
     const bool tesauro = n_inputs_ == TESAURO_INPUTS;
     if (!tesauro && n_inputs_ != EXTENDED_CONTACT_INPUTS)
         throw std::invalid_argument("Board inference requires Tesauro or extended contact inputs");
-    int indices[INPUT_DELTA_LIMIT];
-    float values[INPUT_DELTA_LIMIT];
+    int indices[INPUT_DELTA_CAPACITY];
+    float values[INPUT_DELTA_CAPACITY];
     const int count = board_input_deltas(board, base, saved_inputs, tesauro, indices, values);
     if (count == INPUT_DELTA_LIMIT) {
         if (tesauro) return forward(compute_tesauro_inputs(board));

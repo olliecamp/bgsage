@@ -1967,6 +1967,20 @@ std::array<float, EXTENDED_CONTACT_INPUTS> compute_extended_contact_inputs(const
 }
 
 
+#if defined(__AVX2__)
+// For each 8-bit mask of changed lanes, the changed lane numbers in ascending
+// order (the remaining entries are zero and land past the kept ones).
+static constexpr auto changed_lane_order = [] {
+    std::array<std::array<unsigned char, 8>, 256> table{};
+    for (unsigned mask = 0; mask < 256; ++mask) {
+        int kept = 0;
+        for (int lane = 0; lane < 8; ++lane)
+            if (mask & (1u << lane)) table[mask][kept++] = static_cast<unsigned char>(lane);
+    }
+    return table;
+}();
+#endif
+
 int board_input_deltas(const Board& board, const Board& base, const float* saved_inputs,
                        bool tesauro, int* indices, float* values) {
     unsigned changed = 0;
@@ -1999,14 +2013,35 @@ int board_input_deltas(const Board& board, const Board& base, const float* saved
         contact_aux(board, p_aux, o_aux, same_opponent ? saved_inputs + opponent_aux_offset : nullptr,
                     previous_front);
     }
+    // Whether an input changed is close to a coin toss per input, so the list
+    // is built without branching on it: every difference is written to the
+    // next free slot, and the slot is kept only if the difference is nonzero.
+    // The lists have room for every input that can be compared (see
+    // INPUT_DELTA_CAPACITY), so no bound check sits on the slot counter's
+    // dependency chain.
     int count = 0;
     auto append = [&](int index, float current) {
         const float delta = current - saved_inputs[index];
-        if (delta != 0.0f && count < INPUT_DELTA_LIMIT) {
-            indices[count] = index;
-            values[count++] = delta;
-        }
+        indices[count] = index;
+        values[count] = delta;
+        count += static_cast<int>(delta != 0.0f);
     };
+#if defined(__AVX2__)
+    // Eight inputs at once: the same subtraction per lane, then the changed
+    // lanes are packed to the front in lane order. Lane j of `order` is the
+    // source lane of the j-th changed input, so its index is first + order.
+    auto append8 = [&](int first, const float* current) {
+        const __m256 delta = _mm256_sub_ps(_mm256_loadu_ps(current), _mm256_loadu_ps(saved_inputs + first));
+        const unsigned kept = static_cast<unsigned>(
+            _mm256_movemask_ps(_mm256_cmp_ps(delta, _mm256_setzero_ps(), _CMP_NEQ_UQ)));
+        const __m256i order = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(changed_lane_order[kept].data())));
+        _mm256_storeu_ps(values + count, _mm256_permutevar8x32_ps(delta, order));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(indices + count),
+                            _mm256_add_epi32(order, _mm256_set1_epi32(first)));
+        count += _mm_popcnt_u32(kept);
+    };
+#endif
     const int aux_count = tesauro ? 2 : 26;
     for (int side = 0; side < 2; ++side) {
         const int offset = side * (96 + aux_count);
@@ -2020,9 +2055,14 @@ int board_input_deltas(const Board& board, const Board& base, const float* saved
             for (int k = 0; k < 4; ++k) append(offset + 4 * (point - 1) + k, row[k]);
         }
         const float* aux = side ? o_aux : p_aux;
-        for (int k = 0; k < aux_count; ++k) append(offset + 96 + k, aux[k]);
+        int k = 0;
+#if defined(__AVX2__)
+        for (; k + 7 < aux_count; k += 8) append8(offset + 96 + k, aux + k);
+#endif
+        for (; k < aux_count; ++k) append(offset + 96 + k, aux[k]);
     }
-    return count;
+    // A list of INPUT_DELTA_LIMIT or more differences requests dense inference.
+    return count < INPUT_DELTA_LIMIT ? count : INPUT_DELTA_LIMIT;
 }
 
 // ======================== Game Plan Classification ========================

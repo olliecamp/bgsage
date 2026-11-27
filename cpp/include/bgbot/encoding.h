@@ -10,9 +10,16 @@ namespace bgbot {
 constexpr int TESAURO_INPUTS = 196;
 constexpr int EXTENDED_CONTACT_INPUTS = 244;
 constexpr int INPUT_DELTA_LIMIT = 64;
+// Room board_input_deltas needs in each of its output lists: every input it
+// can compare (two sides of 24 points x 4 plus 26 auxiliary inputs) and eight
+// spare entries for its eight-wide stores.
+constexpr int INPUT_DELTA_CAPACITY = 2 * (24 * 4 + 26) + 8;
 
 // Compare two boards in the same network's encoding. Writes differences in
 // ascending feature order. A result of INPUT_DELTA_LIMIT requests dense inference.
+// `indices` and `values` must each hold INPUT_DELTA_CAPACITY entries. The lists
+// are built without a bound check, so entries past the returned count are
+// unspecified (as are both lists when dense inference is requested).
 int board_input_deltas(const Board& board, const Board& base, const float* saved_inputs,
                        bool tesauro, int* indices, float* values);
 
