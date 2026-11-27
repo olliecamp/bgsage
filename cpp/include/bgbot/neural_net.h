@@ -11,8 +11,30 @@
 #include <memory>
 #include <array>
 #include <mutex>
+#include <new>
+#include <cstddef>
 
 namespace bgbot {
+
+// std::allocator with 64-byte alignment, for buffers the SIMD kernels stream.
+template <class T>
+struct CacheAlignedAllocator {
+    using value_type = T;
+    CacheAlignedAllocator() = default;
+    template <class U> CacheAlignedAllocator(const CacheAlignedAllocator<U>&) {}
+    // Over-allocates and keeps the block's own address just below the aligned
+    // one. (Aligned operator new is unavailable on older macOS targets.)
+    T* allocate(std::size_t n) {
+        void* block = ::operator new(n * sizeof(T) + 64 + sizeof(void*));
+        const auto first = reinterpret_cast<std::uintptr_t>(block) + sizeof(void*);
+        void** aligned = reinterpret_cast<void**>((first + 63) & ~std::uintptr_t{63});
+        aligned[-1] = block;
+        return reinterpret_cast<T*>(aligned);
+    }
+    void deallocate(T* p, std::size_t) { ::operator delete(reinterpret_cast<void**>(p)[-1]); }
+    template <class U> bool operator==(const CacheAlignedAllocator<U>&) const { return true; }
+    template <class U> bool operator!=(const CacheAlignedAllocator<U>&) const { return false; }
+};
 
 constexpr int NN_INPUTS  = TESAURO_INPUTS;  // 196 (legacy, for backward compat)
 constexpr int NN_OUTPUTS = NUM_OUTPUTS;     // 5: P(win), P(gw), P(bw), P(gl), P(bl)
@@ -155,7 +177,9 @@ private:
     // hidden_weights_T_: shape [n_inputs_, n_hidden]  (no bias column)
     // Column i of hidden_weights_ (stride n_inputs_+1) becomes row i of this.
     // Built lazily on first forward_from_base call, or after load_weights.
-    mutable std::vector<float> hidden_weights_T_;
+    // Cache-line aligned: with a hidden width that is a multiple of 16, every
+    // column starts on a line boundary and no 64-byte load straddles two lines.
+    mutable std::vector<float, CacheAlignedAllocator<float>> hidden_weights_T_;
     // Cached hidden bias vector (contiguous copy for fast memcpy initialization)
     mutable std::vector<float> hidden_biases_;
     mutable volatile bool transposed_weights_valid_ = false;
