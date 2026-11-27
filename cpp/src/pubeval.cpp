@@ -90,19 +90,40 @@ PubEval::PubEval(WeightSource src) {
     std::copy(wr, wr + 122, weights_race_.begin());
 }
 
-void PubEval::compute_inputs(const Board& board, double* inputs) const {
-    // Zero out
-    std::memset(inputs, 0, 122 * sizeof(double));
+namespace {
+// The five inputs of one point for every checker count from -15 to 15 (the
+// opponent's counts negative), as the per-point tests assign them:
+// [n == -1, n == 1, n >= 2, n == 3, n >= 4 ? (n - 3) / 2 : 0].
+struct PointInputs {
+    double rows[31][5];
+    constexpr PointInputs() : rows{} {
+        for (int n = -15; n <= 15; ++n) {
+            double* row = rows[n + 15];
+            if (n == -1) row[0] = 1.0;
+            if (n == 1)  row[1] = 1.0;
+            if (n >= 2)  row[2] = 1.0;
+            if (n == 3)  row[3] = 1.0;
+            if (n >= 4)  row[4] = (n - 3) / 2.0;
+        }
+    }
+};
+constexpr PointInputs point_inputs;
+} // namespace
 
+void PubEval::compute_inputs(const Board& board, double* inputs) const {
     // PubEval indexes points from 24 down to 1 (i.e., pubeval point 0 = our point 24)
     for (int i = 0; i < 24; ++i) {
         int n = board[24 - i]; // our board point 24, 23, ... 1
-        if (n == 0) continue;
-        if (n == -1)         inputs[5 * i]     = 1.0;
-        if (n == 1)          inputs[5 * i + 1] = 1.0;
-        if (n >= 2)          inputs[5 * i + 2] = 1.0;
-        if (n == 3)          inputs[5 * i + 3] = 1.0;
-        if (n >= 4)          inputs[5 * i + 4] = (n - 3) / 2.0;
+        // Each point owns five inputs; copy its row rather than branch on the count.
+        if (n >= -15 && n <= 15) {
+            std::memcpy(inputs + 5 * i, point_inputs.rows[n + 15], 5 * sizeof(double));
+        } else {
+            // No legal board has such a count; keep the per-point tests' answer.
+            double* row = inputs + 5 * i;
+            row[0] = row[1] = row[3] = 0.0;
+            row[2] = n >= 2 ? 1.0 : 0.0;
+            row[4] = n >= 4 ? (n - 3) / 2.0 : 0.0;
+        }
     }
 
     inputs[120] = board[0] / 2.0;            // opponent checkers on bar / 2
