@@ -244,6 +244,61 @@ static inline float hsum_f32x8(float32x4_t lo, float32x4_t hi) {
     s = vpaddq_f32(s, s);
     return vgetq_lane_f32(s, 0);
 }
+
+// Hidden-layer sums held in registers. Each tile of hidden units starts from
+// `start` and takes every listed column in list order, one fused multiply-add
+// per column, so every sum sees the same FMA sequence as the one-column-per-
+// pass loops (which load and store the sums once per column). R quads per
+// tile: eight independent accumulators cover the FMA latency on Neoverse
+// cores with two vector pipes.
+#ifndef BGBOT_NEON_TILE
+#define BGBOT_NEON_TILE 8
+#endif
+template <int R>
+static inline void neon_column_tile(const float* start, const float* weights, int nh, int h,
+                                    const int* columns, const float* values, int count,
+                                    float32x4_t* acc) {
+    for (int r = 0; r < R; ++r) acc[r] = vld1q_f32(start + h + 4 * r);
+    for (int d = 0; d < count; ++d) {
+        const float* w = weights + columns[d] * nh + h;
+        const float32x4_t v = vdupq_n_f32(values[d]);
+        for (int r = 0; r < R; ++r) acc[r] = vfmaq_f32(acc[r], v, vld1q_f32(w + 4 * r));
+    }
+}
+
+// out[h] = start[h] + values[0]*W[columns[0]][h] + values[1]*W[columns[1]][h] + ...
+// accumulated left to right. With `activate`, units below nh & ~7 take the
+// vector sigmoid and the rest fast_sigmoid, as the per-column paths do.
+static void neon_hidden_sums(const float* start, const float* weights, int nh,
+                             const int* columns, const float* values, int count,
+                             float* out, bool activate) {
+    const int vector_end = nh & ~7;
+    int h = 0;
+    for (; h + 4 * BGBOT_NEON_TILE <= nh; h += 4 * BGBOT_NEON_TILE) {
+        float32x4_t acc[BGBOT_NEON_TILE];
+        neon_column_tile<BGBOT_NEON_TILE>(start, weights, nh, h, columns, values, count, acc);
+        for (int r = 0; r < BGBOT_NEON_TILE; ++r)
+            vst1q_f32(out + h + 4 * r, activate ? sigmoid_f32x4(acc[r]) : acc[r]);
+    }
+    for (; h + 16 <= nh; h += 16) {
+        float32x4_t acc[4];
+        neon_column_tile<4>(start, weights, nh, h, columns, values, count, acc);
+        for (int r = 0; r < 4; ++r)
+            vst1q_f32(out + h + 4 * r, activate && h + 4 * r + 4 <= vector_end ? sigmoid_f32x4(acc[r]) : acc[r]);
+    }
+    for (; h + 4 <= nh; h += 4) {
+        float32x4_t acc[1];
+        neon_column_tile<1>(start, weights, nh, h, columns, values, count, acc);
+        vst1q_f32(out + h, activate && h + 4 <= vector_end ? sigmoid_f32x4(acc[0]) : acc[0]);
+    }
+    for (; h < nh; ++h) {
+        float sum = start[h];
+        for (int d = 0; d < count; ++d) sum += values[d] * weights[columns[d] * nh + h];
+        out[h] = sum;
+    }
+    if (activate)
+        for (h = vector_end; h < nh; ++h) out[h] = fast_sigmoid(out[h]);
+}
 #endif
 
 // SIMD dot product: compute sum of a[i]*b[i] for i=0..n-1
@@ -388,6 +443,9 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward(const float* inputs) const 
         n_nz += static_cast<int>(value != 0.0f);
     }
 
+#if defined(BGBOT_USE_NEON)
+    neon_hidden_sums(hiddens, hidden_weights_T_.data(), nh, nz_idx, nz_val, n_nz, hiddens, true);
+#else
     // Process groups of non-zero inputs together to reduce hiddens array passes.
     // Each group does multiple FMAs per hiddens element per pass.
     int d = 0;
@@ -481,6 +539,8 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward(const float* inputs) const 
             hiddens[h] = fast_sigmoid(hiddens[h]);
         }
     }
+
+#endif
 
     // Output layer: 5 dot products with SIMD
     std::array<float, NN_OUTPUTS> outputs;
@@ -816,6 +876,21 @@ void NeuralNetwork::save_hidden_base(const float* inputs, float* saved_base, flo
     std::memcpy(saved_base, hidden_biases_.data(), n_hidden_ * sizeof(float));
     // Accumulate in input order. The saved pre-sigmoid sums also serve as
     // the unmodified input to the output pass when a prediction is needed.
+#if defined(BGBOT_USE_NEON)
+    if (n_inputs_ <= EXTENDED_CONTACT_INPUTS) {
+        int active[EXTENDED_CONTACT_INPUTS];
+        float values[EXTENDED_CONTACT_INPUTS];
+        int n_active = 0;
+        for (int i = 0; i < n_inputs_; ++i) {
+            active[n_active] = i;
+            values[n_active] = inputs[i];
+            n_active += static_cast<int>(inputs[i] != 0.0f);
+        }
+        neon_hidden_sums(saved_base, hidden_weights_T_.data(), n_hidden_, active, values, n_active,
+                         saved_base, false);
+        return;
+    }
+#endif
 #if defined(BGBOT_USE_AVX2) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     // The non-zero inputs are listed first, without a branch on each input,
     // and then applied four per pass: every hidden sum takes the same FMAs in
@@ -1086,6 +1161,10 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward_board_from_base(
 static void activate_hidden_deltas(const float* weights, const float* saved_base, int nh,
                                    const int* delta_indices, const float* delta_vals, int n_deltas,
                                    float* hiddens) {
+#if defined(BGBOT_USE_NEON)
+    neon_hidden_sums(saved_base, weights, nh, delta_indices, delta_vals, n_deltas, hiddens, true);
+    return;
+#endif
     std::memcpy(hiddens, saved_base, nh * sizeof(float));
 
     // Apply deltas using transposed weight matrix for contiguous column access.
