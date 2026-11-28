@@ -3,6 +3,9 @@
 #include "bgbot/encoding.h"
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(__arm64__)
+#include <arm_neon.h>
+#define BGBOT_ENCODER_NEON 1
 #endif
 #include "bgbot/board.h"
 #include <algorithm>
@@ -1038,6 +1041,29 @@ struct OwnPoints {
         return _mm_cvtsi128_si32(half);
     }
 };
+#elif defined(BGBOT_ENCODER_NEON)
+// NEON form of the AVX2 OwnPoints above: four points per vector.
+struct OwnPoints {
+    int32x4_t checkers[6];
+    int32x4_t point[6];
+    explicit OwnPoints(const Board& board) {
+        const int32x4_t first = {1, 2, 3, 4};
+        for (int k = 0; k < 6; ++k) {
+            checkers[k] = vmaxq_s32(vld1q_s32(board.data() + 1 + 4 * k), vdupq_n_s32(0));
+            point[k] = vaddq_s32(first, vdupq_n_s32(4 * k));
+        }
+    }
+    template <class Weight>
+    int sum(Weight weight) const {
+        int32x4_t total = weight(point[0], checkers[0]);
+        for (int k = 1; k < 6; ++k) total = vaddq_s32(total, weight(point[k], checkers[k]));
+        return vaddvq_s32(total);
+    }
+};
+// Lanes where the comparison holds keep `value`; the rest are zero.
+static inline int32x4_t keep_if(uint32x4_t condition, int32x4_t value) {
+    return vandq_s32(value, vreinterpretq_s32_u32(condition));
+}
 #endif
 
 int moment2(const Board& board) {
@@ -1054,6 +1080,14 @@ int moment2(const Board& board) {
     int total_checkers = bar + own.sum([](__m256i, __m256i n) { return n; });
     int total_weighted = 24 * bar + own.sum([&](__m256i point, __m256i n) {
         return _mm256_mullo_epi32(_mm256_sub_epi32(point, one), n);
+    });
+#elif defined(BGBOT_ENCODER_NEON)
+    const OwnPoints own(board);
+    const int bar = std::max(board[25], 0);
+    const int32x4_t one = vdupq_n_s32(1);
+    int total_checkers = bar + own.sum([](int32x4_t, int32x4_t n) { return n; });
+    int total_weighted = 24 * bar + own.sum([&](int32x4_t point, int32x4_t n) {
+        return vmulq_s32(vsubq_s32(point, one), n);
     });
 #else
     // Compute weighted mean of checker positions (0-indexed)
@@ -1082,6 +1116,16 @@ int moment2(const Board& board) {
     int k = bar * bar_above * bar_above + own.sum([&](__m256i point, __m256i n) {
         const __m256i above = _mm256_max_epi32(_mm256_sub_epi32(point, mean_point), _mm256_setzero_si256());
         return _mm256_mullo_epi32(_mm256_mullo_epi32(n, above), above);
+    });
+#elif defined(BGBOT_ENCODER_NEON)
+    const int32x4_t mean_point = vdupq_n_s32(mean + 1);
+    const int bar_above = std::max(24 - mean, 0);
+    int j = (bar_above > 0 ? bar : 0) + own.sum([&](int32x4_t point, int32x4_t n) {
+        return keep_if(vcgtq_s32(point, mean_point), n);
+    });
+    int k = bar * bar_above * bar_above + own.sum([&](int32x4_t point, int32x4_t n) {
+        const int32x4_t above = vmaxq_s32(vsubq_s32(point, mean_point), vdupq_n_s32(0));
+        return vmulq_s32(vmulq_s32(n, above), above);
     });
 #else
     int k = 0;
@@ -1416,6 +1460,11 @@ static int break_contact_fast(const Board& board, int opp_back) {
     return (25 - opp_back) * std::max(board[25], 0) + OwnPoints(board).sum([&](__m256i point, __m256i n) {
         return _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(point, back), _mm256_setzero_si256()), n);
     });
+#elif defined(BGBOT_ENCODER_NEON)
+    const int32x4_t back = vdupq_n_s32(opp_back);
+    return (25 - opp_back) * std::max(board[25], 0) + OwnPoints(board).sum([&](int32x4_t point, int32x4_t n) {
+        return vmulq_s32(vmaxq_s32(vsubq_s32(point, back), vdupq_n_s32(0)), n);
+    });
 #else
     int n = 0;
     for (int pt = 1; pt <= 25; ++pt)
@@ -1430,6 +1479,11 @@ static int free_pip_fast(const Board& board, int opp_back) {
     const __m256i back = _mm256_set1_epi32(opp_back);
     return OwnPoints(board).sum([&](__m256i point, __m256i n) {
         return _mm256_mullo_epi32(_mm256_and_si256(point, _mm256_cmpgt_epi32(back, point)), n);
+    });
+#elif defined(BGBOT_ENCODER_NEON)
+    const int32x4_t back = vdupq_n_s32(opp_back);
+    return OwnPoints(board).sum([&](int32x4_t point, int32x4_t n) {
+        return vmulq_s32(keep_if(vcgtq_s32(back, point), point), n);
     });
 #else
     int p = 0;
@@ -1467,6 +1521,22 @@ static int timing_fast(const Board& board, int opp_back) {
         no += own.sum(counted);
         t += own.sum([&](__m256i point, __m256i n) {
             return _mm256_mullo_epi32(_mm256_sub_epi32(point, one), counted(point, n));
+        });
+    }
+#elif defined(BGBOT_ENCODER_NEON)
+    {
+        const OwnPoints own(board);
+        const int32x4_t one = vdupq_n_s32(1);
+        const int32x4_t full = vdupq_n_s32(full_through);
+        const auto counted = [&](int32x4_t point, int32x4_t n) {
+            const int32x4_t spare = vaddq_s32(vmaxq_s32(vsubq_s32(n, vdupq_n_s32(2)), vdupq_n_s32(0)),
+                                              keep_if(vceqq_s32(n, one), one));
+            const int32x4_t chosen = vbslq_s32(vcgtq_s32(point, full), spare, n);
+            return keep_if(vcgtq_s32(point, vdupq_n_s32(6)), chosen);
+        };
+        no += own.sum(counted);
+        t += own.sum([&](int32x4_t point, int32x4_t n) {
+            return vmulq_s32(vsubq_s32(point, one), counted(point, n));
         });
     }
 #else
@@ -2040,6 +2110,22 @@ static constexpr auto changed_lane_order = [] {
     }
     return table;
 }();
+#elif defined(BGBOT_ENCODER_NEON)
+// For each 4-bit mask of changed lanes, the byte gather that moves those
+// lanes' four bytes to the front in ascending lane order.
+static constexpr auto changed_lane_bytes = [] {
+    std::array<std::array<unsigned char, 16>, 16> table{};
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        int kept = 0;
+        for (int lane = 0; lane < 4; ++lane)
+            if (mask & (1u << lane)) {
+                for (int b = 0; b < 4; ++b)
+                    table[mask][4 * kept + b] = static_cast<unsigned char>(4 * lane + b);
+                ++kept;
+            }
+    }
+    return table;
+}();
 #endif
 
 int board_input_deltas(const Board& board, const Board& base, const float* saved_inputs,
@@ -2102,6 +2188,21 @@ int board_input_deltas(const Board& board, const Board& base, const float* saved
                             _mm256_add_epi32(order, _mm256_set1_epi32(first)));
         count += _mm_popcnt_u32(kept);
     };
+#elif defined(BGBOT_ENCODER_NEON)
+    // Four inputs at once, as append8 does on AVX2: the changed lanes' bytes
+    // are gathered to the front with one table lookup per list.
+    auto append4 = [&](int first, const float* current) {
+        const float32x4_t delta = vsubq_f32(vld1q_f32(current), vld1q_f32(saved_inputs + first));
+        // Not equal to zero, unordered included, like the scalar `!=`.
+        const uint32x4_t changed_lanes = vmvnq_u32(vceqq_f32(delta, vdupq_n_f32(0.0f)));
+        const uint32x4_t lane_bit = {1, 2, 4, 8};
+        const unsigned kept = vaddvq_u32(vandq_u32(changed_lanes, lane_bit));
+        const uint8x16_t gather = vld1q_u8(changed_lane_bytes[kept].data());
+        vst1q_f32(values + count, vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(delta), gather)));
+        const int32x4_t index = vaddq_s32(vdupq_n_s32(first), int32x4_t{0, 1, 2, 3});
+        vst1q_s32(indices + count, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(index), gather)));
+        count += __builtin_popcount(kept);
+    };
 #endif
     const int aux_count = tesauro ? 2 : 26;
     for (int side = 0; side < 2; ++side) {
@@ -2113,12 +2214,18 @@ int board_input_deltas(const Board& board, const Board& base, const float* saved
             const int previous = side ? -base[point] : base[point];
             if (n <= 0 && previous <= 0) continue;
             const float* row = point_feature_row(n);
+#if defined(BGBOT_ENCODER_NEON)
+            append4(offset + 4 * (point - 1), row);
+#else
             for (int k = 0; k < 4; ++k) append(offset + 4 * (point - 1) + k, row[k]);
+#endif
         }
         const float* aux = side ? o_aux : p_aux;
         int k = 0;
 #if defined(__AVX2__)
         for (; k + 7 < aux_count; k += 8) append8(offset + 96 + k, aux + k);
+#elif defined(BGBOT_ENCODER_NEON)
+        for (; k + 3 < aux_count; k += 4) append4(offset + 96 + k, aux + k);
 #endif
         for (; k < aux_count; ++k) append(offset + 96 + k, aux[k]);
     }
