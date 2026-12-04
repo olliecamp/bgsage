@@ -1,0 +1,29 @@
+# Temporary: time the widest 1-1 and 2-2 checker plays on aarch64 for three
+# builds on one runner, interleaved. Not for upstream.
+name: ARM wide doubles
+on:
+  push:
+    branches: [arm-wide]
+jobs:
+  run:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build three venvs
+        run: |
+          nproc; lscpu | grep -E "Model name|^CPU\(s\)"
+          for pair in base:neon-sigmoid-v2 fable:arm-parity-fable neon:arm-parity-neon; do
+            n=${pair%%:*}; ref=${pair#*:}
+            git fetch -q origin $ref && git worktree add -q /tmp/src_$n FETCH_HEAD
+            python -m venv /tmp/venv_$n
+            /tmp/venv_$n/bin/pip -q install /tmp/src_$n
+          done
+      - name: Time wide doubles (twice, interleaved)
+        run: |
+          for r in 1 2; do for n in base fable neon; do
+            (cd /tmp && /tmp/venv_$n/bin/python $GITHUB_WORKSPACE/bench_wide/wide.py $n 4 1ply 2ply 3ply truncated1)
+          done; done
