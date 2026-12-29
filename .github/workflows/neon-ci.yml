@@ -1,0 +1,36 @@
+# Temporary: NEON PR check on x86_64, Linux aarch64 and macOS arm64 against upstream main. Not for upstream.
+name: NEON check
+on:
+  push:
+    branches: [neon-s13-ci]
+jobs:
+  run:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Build upstream main and this PR
+        run: |
+          git fetch -q https://github.com/markbgsage/bgsage.git main:upstream-main
+          git worktree add -q ../base upstream-main
+          for t in base pr; do
+            src=$([ $t = base ] && echo ../base || echo .)
+            python -m venv ../venv_$t
+            ../venv_$t/bin/pip -q install --upgrade pip
+            ../venv_$t/bin/pip -q install "$src" pytest --config-settings "cmake.define.BGSAGE_INCLUDE_STAGE14=ON"
+          done
+      - name: Tests (PR build)
+        run: |
+          mkdir -p ../pr_build && cp $(../venv_pr/bin/python -c "import bgbot_cpp; print(bgbot_cpp.__file__)") build/ 2>/dev/null || true
+          ../venv_pr/bin/python -m pytest -q -p no:cacheprovider tests/test_stage13.py tests/test_stage14.py tests/test_neon_dotprod.py 2>&1 | tail -8
+      - name: Hashes and timings, base then PR
+        run: |
+          for t in base pr base pr; do echo "== $t"; (cd /tmp && $GITHUB_WORKSPACE/../venv_$t/bin/python $GITHUB_WORKSPACE/scripts/neon_ci_check.py $GITHUB_WORKSPACE/data/money_benchmark/benchmark.json.gz); done
