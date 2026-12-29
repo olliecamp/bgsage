@@ -1,0 +1,29 @@
+# Temporary: Stage 14 vs Stage 13 timing on x86_64 and aarch64. Not for upstream.
+name: Stage 14 timing
+on:
+  push:
+    branches: [arm-s14]
+jobs:
+  run:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build with Stage 14 weights
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)"
+          python -m pip install --upgrade pip
+          python -m pip install . pytest --config-settings "cmake.define.BGSAGE_INCLUDE_STAGE14=ON"
+      - name: Stage 14 tests
+        continue-on-error: true
+        run: python -m pytest -q -p no:cacheprovider tests/test_stage14.py tests/test_stage13.py 2>&1 | tail -15
+      - name: Time Stage 14 against Stage 13
+        run: python scripts/arm_s14_timing.py
