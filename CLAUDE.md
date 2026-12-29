@@ -864,6 +864,14 @@ make -j
 
 On Apple Silicon: NEON intrinsics used instead of AVX2, no `-ffast-math`.
 
+On AArch64 (Apple Silicon, AWS Graviton) the Stage 13/14 engine's hot kernels have
+NEON forms: the INT8 layers use SDOT (the dotprod extension), and the shared-stem
+sums, row quantizer and Stage 14 shortlist sums use base NEON. A build for plain
+Armv8-A compiles the SDOT kernel for dotprod alone and checks the CPU at run time
+(`has_neon_dotprod_runtime()` in `dcfn_v4_unified.h`), so one wheel runs everywhere.
+Every path gives the scalar results bit for bit; `BGSAGE_NO_DOTPROD=1` forces the
+portable INT8 path, and `tests/test_neon_dotprod.py` checks the two agree.
+
 ### Linux / Docker (CPU-only)
 
 Use `CMakeLists_cpu.txt`. Flags: `-mavx2 -mfma -ffast-math -march=native`.

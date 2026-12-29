@@ -330,6 +330,36 @@ static inline float quantize_row_u8_avx2(const float* __restrict x, int K, uint8
 static inline float quantize_row_u8_scalar(const float* __restrict x, int K, uint8_t* __restrict u_out) {
 #if defined(BGBOT_DCFN_AVX2)
     return quantize_row_u8_avx2(x, K, u_out);
+#elif defined(BGBOT_DCFN_NEON)
+    // NEON form of the scalar quantizer: the same max |x|, the same product
+    // x * inv_x, rounded to nearest-even (vcvtnq, as nearbyint and AVX2's
+    // cvtps do) and saturated to -127..127 on the way down to bytes.
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 4 <= K; k += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(x + k)));
+    float max_abs = vmaxvq_f32(vmax);
+    for (; k < K; ++k) max_abs = std::max(max_abs, std::abs(x[k]));
+    if (max_abs <= 1e-12f) {
+        std::memset(u_out, 128, static_cast<size_t>(K));
+        return 0.0f;
+    }
+    const float scale_x = max_abs * (1.0f / 127.0f);
+    const float inv_x = 127.0f / max_abs;
+    const float32x4_t vinv = vdupq_n_f32(inv_x);
+    const int16x8_t lim = vdupq_n_s16(127);
+    k = 0;
+    for (; k + 8 <= K; k += 8) {
+        const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k), vinv));
+        const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k + 4), vinv));
+        int16x8_t q = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+        q = vmaxq_s16(vminq_s16(q, lim), vnegq_s16(lim));
+        vst1_u8(u_out + k, vreinterpret_u8_s8(veor_s8(vmovn_s16(q), vdup_n_s8(-128))));
+    }
+    for (; k < K; ++k) {
+        const float v = std::clamp(std::nearbyint(x[k] * inv_x), -127.0f, 127.0f);
+        u_out[k] = static_cast<uint8_t>(static_cast<int>(v) + 128);
+    }
+    return scale_x;
 #else
     float max_abs = 0.0f;
     for (int k = 0; k < K; ++k) {
@@ -1002,6 +1032,49 @@ struct SharedStem {
                 }
             }
         }
+#elif defined(BGBOT_DCFN_NEON)
+        // NEON form: widening multiply-accumulates, a tile of 16 channels of u and
+        // of v per board. Integer sums wrap modulo 2^32 in any order, so they equal
+        // the AVX2 and scalar ones exactly; the gate is the same FP32 sequence.
+        for (int m = 0; m < S; m += 16) {
+            for (int b = 0; b < n_boards; ++b) {
+                const int32_t* base = bases[b] + m;
+                const RowList& list = lists[b];
+                int32x4_t u[4], v[4];
+                for (int j = 0; j < 4; ++j) {
+                    u[j] = vld1q_s32(base + 4 * j);
+                    v[j] = vld1q_s32(base + S + 4 * j);
+                }
+                const int16_t* tile = rows.ptr + m;
+                for (int i = 0; i < list.n; ++i) {
+                    const int16_t x = static_cast<int16_t>(list.x[i]);
+                    const int16_t* p = tile + list.at[i];
+                    const int16x8_t a0 = vld1q_s16(p), a1 = vld1q_s16(p + 8);
+                    const int16x8_t b0 = vld1q_s16(p + S), b1 = vld1q_s16(p + S + 8);
+                    u[0] = vmlal_n_s16(u[0], vget_low_s16(a0), x);
+                    u[1] = vmlal_high_n_s16(u[1], a0, x);
+                    u[2] = vmlal_n_s16(u[2], vget_low_s16(a1), x);
+                    u[3] = vmlal_high_n_s16(u[3], a1, x);
+                    v[0] = vmlal_n_s16(v[0], vget_low_s16(b0), x);
+                    v[1] = vmlal_high_n_s16(v[1], b0, x);
+                    v[2] = vmlal_n_s16(v[2], vget_low_s16(b1), x);
+                    v[3] = vmlal_high_n_s16(v[3], b1, x);
+                }
+                if constexpr (Gated) {
+                    float* out = static_cast<float*>(outs[b]) + m;
+                    for (int j = 0; j < 4; ++j) {
+                        const float32x4_t prod = vmulq_f32(vcvtq_f32_s32(vmaxq_s32(u[j], vdupq_n_s32(0))), vcvtq_f32_s32(v[j]));
+                        vst1q_f32(out + 4 * j, vmulq_f32(prod, vld1q_f32(gain.ptr + m + 4 * j)));
+                    }
+                } else {
+                    int32_t* out = static_cast<int32_t*>(outs[b]) + m;
+                    for (int j = 0; j < 4; ++j) {
+                        vst1q_s32(out + 4 * j, u[j]);
+                        vst1q_s32(out + S + 4 * j, v[j]);
+                    }
+                }
+            }
+        }
 #else
         for (int b = 0; b < n_boards; ++b) {
             // Unsigned arithmetic, because partial sums may wrap.
@@ -1517,6 +1590,51 @@ struct UnifiedDcfnV6 {
 #pragma GCC push_options
 #pragma GCC target("avx2,avxvnni")
 #endif
+#if defined(BGBOT_DCFN_NEON)
+    // NEON SDOT form of the AVX2 kernel below. Each 32-bit lane of a 16-byte
+    // weight row holds one output's four k bytes, which is the SDOT layout. SDOT
+    // is signed x signed, so the input byte u = q + 128 goes in as q (u ^ 0x80)
+    // and the sums start at zero: sum q*w == sum u*w - 128*sum w, the VNNI and
+    // scalar paths' value exactly. The float finish is the scalar one.
+    template <int MR, bool Accum>
+    BGBOT_DCFN_DOTPROD_TARGET
+    static void run_1panel_int8_sdot(const PackedLinearInt8& L, const int8_t* __restrict pan_base, int m0,
+                                     const uint8_t* __restrict U_q, int ldu,
+                                     const float* __restrict row_scales,
+                                     float* __restrict B_out, int ldb)
+    {
+        int32x4_t acc[MR][4];
+        for (int r = 0; r < MR; ++r)
+            for (int j = 0; j < 4; ++j) acc[r][j] = vdupq_n_s32(0);
+        for (int k4 = 0; k4 < L.K4; ++k4) {
+            const int8_t* wp = pan_base + static_cast<size_t>(k4) * 64u;
+            const int8x16_t w0 = vld1q_s8(wp);
+            const int8x16_t w1 = vld1q_s8(wp + 16);
+            const int8x16_t w2 = vld1q_s8(wp + 32);
+            const int8x16_t w3 = vld1q_s8(wp + 48);
+            for (int r = 0; r < MR; ++r) {
+                uint32_t u4;
+                std::memcpy(&u4, U_q + static_cast<size_t>(r) * ldu + 4 * k4, 4);
+                const int8x16_t x = vreinterpretq_s8_u32(vdupq_n_u32(u4 ^ 0x80808080u));
+                acc[r][0] = vdotq_s32(acc[r][0], w0, x);
+                acc[r][1] = vdotq_s32(acc[r][1], w1, x);
+                acc[r][2] = vdotq_s32(acc[r][2], w2, x);
+                acc[r][3] = vdotq_s32(acc[r][3], w3, x);
+            }
+        }
+        for (int r = 0; r < MR; ++r) {
+            const float32x4_t sx = vdupq_n_f32(row_scales[r]);
+            float* dst = B_out + static_cast<size_t>(r) * ldb + m0;
+            for (int j = 0; j < 4; ++j) {
+                float32x4_t f = vfmaq_f32(vld1q_f32(L.bias.ptr + m0 + 4 * j), vcvtq_f32_s32(acc[r][j]),
+                                          vmulq_f32(sx, vld1q_f32(L.scale_w.ptr + m0 + 4 * j)));
+                if constexpr (Accum) f = vaddq_f32(f, vld1q_f32(dst + 4 * j));
+                vst1q_f32(dst + 4 * j, f);
+            }
+        }
+    }
+#endif
+
     // 1-panel Zero-Spill AVX-VNNI INT8 Micro-Kernel (MR in 1..6 rows, PW = 16 outputs, 32 MACs/instruction!)
     template <int MR, bool Accum, bool UseVnni>
     static inline void run_1panel_int8(const PackedLinearInt8& L, int p,
@@ -1609,6 +1727,12 @@ struct UnifiedDcfnV6 {
         if constexpr (MR >= 5) store_row(4, r4_lo, r4_hi);
         if constexpr (MR >= 6) store_row(5, r5_lo, r5_hi);
 #else
+#if defined(BGBOT_DCFN_NEON)
+        if (has_neon_dotprod_runtime()) {
+            run_1panel_int8_sdot<MR, Accum>(L, pan_base, m0, U_q, ldu, row_scales, B_out, ldb);
+            return;
+        }
+#endif
         for (int r = 0; r < MR; ++r) {
             const uint8_t* ur = U_q + static_cast<size_t>(r) * ldu;
             const float sx = row_scales[r];

@@ -38,11 +38,50 @@
 #endif
 #endif
 
+// AArch64 NEON paths (GCC/Clang). The INT8 dot-product kernels also need the
+// dotprod extension (Armv8.2+, every AWS Graviton, Apple M1+); a wheel built for
+// plain Armv8-A compiles them for dotprod alone and checks the CPU at run time.
+#if !defined(BGBOT_DCFN_AVX2) && defined(__aarch64__) && defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#ifndef BGBOT_DCFN_NEON
+#define BGBOT_DCFN_NEON 1
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+#define BGBOT_DCFN_DOTPROD_TARGET
+#elif defined(__clang__)
+#define BGBOT_DCFN_DOTPROD_TARGET __attribute__((target("dotprod")))
+#else
+#define BGBOT_DCFN_DOTPROD_TARGET __attribute__((target("+dotprod")))
+#endif
+#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#include <sys/auxv.h>
+#endif
+#endif
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 
 namespace bgbot {
+
+#if defined(BGBOT_DCFN_NEON)
+// Whether the INT8 kernels may use SDOT. BGSAGE_NO_DOTPROD=1 forces the
+// portable path, which gives the same results (for testing).
+inline bool has_neon_dotprod_runtime() {
+    static const bool s_dotprod = [] {
+        const char* off = std::getenv("BGSAGE_NO_DOTPROD");
+        if (off && *off && *off != '0') return false;
+#if defined(__ARM_FEATURE_DOTPROD)
+        return true;
+#elif defined(__linux__)
+        return (getauxval(AT_HWCAP) & (1UL << 20)) != 0;  // HWCAP_ASIMDDP
+#else
+        return false;
+#endif
+    }();
+    return s_dotprod;
+}
+#endif
 
 struct DcfnV4Header {
     uint32_t magic = 0x4E464344u; // "DCFN"

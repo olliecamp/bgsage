@@ -440,6 +440,15 @@ struct Shortlist {
             store(0,a0); store(16,a1); store(32,a2); store(48,a3);
             store(64,a4); store(80,a5); store(96,a6); store(112,a7);
         }
+#elif defined(BGBOT_DCFN_NEON)
+        // Saturating 16-bit adds, as AVX2's adds_epi16 and the scalar clamp.
+        for (int j=0;j<N;j+=64) {
+            int16x8_t a[8];
+            for (int i=0;i<8;++i) a[i]=vld1q_s16(start+j+8*i);
+            for (int k=0;k<n;++k)
+                for (int i=0;i<8;++i) a[i]=vqaddq_s16(a[i],vld1q_s16(row[k]+j+8*i));
+            for (int i=0;i<8;++i) vst1q_s16(dst+j+8*i,a[i]);
+        }
 #else
         std::copy_n(start,N,dst);
         for (int k=0;k<n;++k)
