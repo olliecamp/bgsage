@@ -21,10 +21,12 @@ for die in (1, 2):
         rows.append((len(possible_moves(list(b), die, die)), x))
     rows.sort(key=lambda t: -t[0])
     wide[die] = rows[:8]
-    print(f"widest {die}-{die}: {[n for n, _ in rows[:8]]}")
+    if len(sys.argv) < 2: print(f"widest {die}-{die}: {[n for n, _ in rows[:8]]}")
 
 NCPU = os.cpu_count()
-print(f"{platform.machine()} cpus={NCPU}", flush=True)
+WORKER = len(sys.argv) > 2 and sys.argv[1] == "--worker"
+if not WORKER:
+    print(f"{platform.machine()} cpus={NCPU}", flush=True)
 analyzers = {}
 def analyzer(model, lvl, threads):
     k = (model, lvl, threads)
@@ -45,11 +47,19 @@ def run(model, lvl, threads, checker, cube, dice=None):
         picks.append(a.cube_action(x["board"], cube_value=x["cube_value"], cube_owner=x["cube_owner"]).optimal_action)
     return tc, time.perf_counter() - t0, picks
 
+import json, subprocess
+SPECS = {}
 def compare(label, lvl, threads, checker, cube, dice=None):
+    # Each measurement runs in a fresh process: the engines keep position caches
+    # between calls, so repeating a set in one process times cache hits.
+    SPECS[label + lvl + str(threads)] = (lvl, threads, checker, cube, dice)
     best = {}
     for rep in range(2):
         for model in (("stage13", "stage14") if rep == 0 else ("stage14", "stage13")):
-            tc, tb, picks = run(model, lvl, threads, checker, cube, dice)
+            out = subprocess.run([sys.executable, __file__, "--worker", model, label + lvl + str(threads)],
+                                 capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+            tc, tb, picks = json.loads(out)
+            picks = [tuple(p) if isinstance(p, list) else p for p in picks]
             if model not in best or tc + tb < sum(best[model][:2]):
                 best[model] = (tc, tb, picks)
     s13, s14 = best["stage13"], best["stage14"]
@@ -59,6 +69,11 @@ def compare(label, lvl, threads, checker, cube, dice=None):
     print(f"{label:9s} {lvl:10s} t{threads}  checker ms/pos S13 {cell(s13[0], nc)} S14 {cell(s14[0], nc)} "
           f"x{s13[0] / max(s14[0], 1e-9):5.2f}   cube ms/pos S13 {cell(s13[1], nb)} S14 {cell(s14[1], nb)} "
           f"{'x%5.2f' % (s13[1] / max(s14[1], 1e-9)) if nb else '':6s}  picks differing {diff}/{nc + nb}", flush=True)
+
+if WORKER:
+    _real_compare = compare
+    def compare(label, lvl, threads, checker, cube, dice=None):
+        SPECS[label + lvl + str(threads)] = (lvl, threads, checker, cube, dice)
 
 PLAN = {"1ply": (300, 100, 41), "2ply": (100, 40, 131), "3ply": (30, 15, 461), "4ply": (4, 3, 2903),
         "truncated1": (6, 4, 2311), "truncated2": (2, 2, 6007)}
@@ -70,3 +85,9 @@ WIDE = {"1ply": 8, "2ply": 8, "3ply": 4, "4ply": 1, "truncated1": 2}
 for lvl, n in WIDE.items():
     for die in (1, 2):
         compare(f"wide {die}-{die}", lvl, NCPU, [x for _, x in wide[die][:n]], [], dice=(die, die))
+
+if WORKER:
+    model, key = sys.argv[2], sys.argv[3]
+    lvl, threads, checker, cube, dice = SPECS[key]
+    tc, tb, picks = run(model, lvl, threads, checker, cube, dice)
+    print(json.dumps([tc, tb, picks]))
