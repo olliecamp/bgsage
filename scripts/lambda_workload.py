@@ -53,9 +53,9 @@ def main(models):
     print(f"{platform.machine()} {chip} cpus={os.cpu_count()}", flush=True)
     print(f"{'model':8s} {'job':10s} {'level':10s} thr {'build s':>8s} {'first ms':>9s} {'mean ms':>9s} {'p50':>8s} {'p95':>8s} {'max':>8s}")
     for model in models:
-        for threads in (1, 2):
+        for threads in [int(t) for t in os.environ.get("THREADS", "1,2").split(",")]:
             for name, level, kind, n in JOBS:
-                if level == "truncated1" and threads == 1:
+                if level == "truncated1" and threads == 1 and "THREADS" not in os.environ:
                     continue
                 r = subprocess.run([sys.executable, __file__, "--worker", model, level, kind, str(n), str(threads)],
                                    capture_output=True, text=True)
