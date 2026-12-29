@@ -1,0 +1,34 @@
+# Fork-only: build the Linux aarch64 cp314 wheels with the NEON Stage 13/14
+# kernels. Standard (Stage 13 weights) and Stage 14 opt-in builds, versioned
+# with local labels so they are never mistaken for PyPI's. Never publishes.
+name: NEON aarch64 wheels
+on:
+  push:
+    branches: [neon-wheels-34]
+  workflow_dispatch:
+jobs:
+  wheels:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [neon, neon.stage14]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Label the version
+        run: sed -i -E 's/^version = "([^"]+)"/version = "\1+${{ matrix.variant }}"/' pyproject.toml && grep '^version' pyproject.toml
+      - uses: pypa/cibuildwheel@v3.4.1
+        env:
+          CIBW_BUILD: cp314-manylinux_aarch64
+          CIBW_ARCHS_LINUX: aarch64
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_CONFIG_SETTINGS: ${{ matrix.variant == 'neon.stage14' && 'cmake.define.BGSAGE_INCLUDE_STAGE14=ON' || '' }}
+      - name: Check the wheel
+        run: |
+          ls -la wheelhouse
+          python3 -m zipfile -l wheelhouse/*.whl | grep -E "models/|bgbot_cpp" 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.variant }}
+          path: wheelhouse/*.whl
